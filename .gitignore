@@ -1,0 +1,25 @@
+# Node
+node_modules/
+frontend/node_modules/
+backend/vendor/
+
+# Next.js
+.next/
+out/
+
+# Python
+__pycache__/
+*.pyc
+venv/
+
+# Environment
+.env
+.env.*
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db

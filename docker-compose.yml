@@ -1,0 +1,58 @@
+version: '3.8'
+
+services:
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "3000:3000"
+    environment:
+      - NEXT_PUBLIC_API_URL=http://localhost:8000
+      - CHOKIDAR_USEPOLLING=true
+      - WATCHPACK_POLLING=true
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    depends_on:
+      - backend
+    networks:
+      - app-network
+
+  backend:
+    build:
+      context: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      - AI_SERVICE_URL=http://ai-service:5000
+      - AI_SERVICE_TIMEOUT=60
+    volumes:
+      - ./backend:/var/www/html
+    depends_on:
+      ai-service:
+        condition: service_healthy
+    networks:
+      - app-network
+
+  ai-service:
+    build:
+      context: ./ai-service
+    ports:
+      - "5000:5000"
+    volumes:
+      - ./ai-service:/app
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://127.0.0.1:5000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 180s
+    environment:
+      - OCR_ENGINE=qwen_vl
+      - QWEN_API_KEY=${QWEN_API_KEY}
+    networks:
+      - app-network
+
+networks:
+  app-network:
+    driver: bridge
