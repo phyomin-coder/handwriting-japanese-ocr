@@ -16,14 +16,14 @@ class OcrProcessTest extends TestCase
     public function test_process_image_stores_completed_result(): void
     {
         Storage::fake('local');
-        config()->set('services.ai.url', 'http://ai-service:5000');
+        config()->set('services.ai.url', 'http://localhost:5000');
 
         Http::fake([
-            'http://ai-service:5000/health' => Http::response([
+            'http://localhost:5000/health' => Http::response([
                 'status' => 'ok',
                 'model_loaded' => true,
             ], 200),
-            'http://ai-service:5000/predict' => Http::response([
+            'http://localhost:5000/predict' => Http::response([
                 'success' => true,
                 'text' => 'sample OCR text',
             ], 200),
@@ -52,14 +52,14 @@ class OcrProcessTest extends TestCase
     public function test_process_image_persists_failed_result_when_ai_service_returns_error(): void
     {
         Storage::fake('local');
-        config()->set('services.ai.url', 'http://ai-service:5000');
+        config()->set('services.ai.url', 'http://localhost:5000');
 
         Http::fake([
-            'http://ai-service:5000/health' => Http::response([
+            'http://localhost:5000/health' => Http::response([
                 'status' => 'ok',
                 'model_loaded' => true,
             ], 200),
-            'http://ai-service:5000/predict' => Http::response([
+            'http://localhost:5000/predict' => Http::response([
                 'detail' => 'OCR model is not ready yet.',
             ], 503),
         ]);
@@ -81,14 +81,14 @@ class OcrProcessTest extends TestCase
     public function test_process_image_extracts_japanese_form_fields(): void
     {
         Storage::fake('local');
-        config()->set('services.ai.url', 'http://ai-service:5000');
+        config()->set('services.ai.url', 'http://localhost:5000');
 
         Http::fake([
-            'http://ai-service:5000/health' => Http::response([
+            'http://localhost:5000/health' => Http::response([
                 'status' => 'ok',
                 'model_loaded' => true,
             ], 200),
-            'http://ai-service:5000/predict' => Http::response([
+            'http://localhost:5000/predict' => Http::response([
                 'success' => true,
                 'text' => 'タナカ タロウ / 男性 / 1990年1月2日 / 123-4567 / 東京都新宿区西新宿1-1-1 / 03-1234-5678',
                 'structured' => [
@@ -134,14 +134,14 @@ class OcrProcessTest extends TestCase
     public function test_process_image_stores_full_structured_japanese_form_data(): void
     {
         Storage::fake('local');
-        config()->set('services.ai.url', 'http://ai-service:5000');
+        config()->set('services.ai.url', 'http://localhost:5000');
 
         Http::fake([
-            'http://ai-service:5000/health' => Http::response([
+            'http://localhost:5000/health' => Http::response([
                 'status' => 'ok',
                 'model_loaded' => true,
             ], 200),
-            'http://ai-service:5000/predict' => Http::response([
+            'http://localhost:5000/predict' => Http::response([
                 'success' => true,
                 'text' => '花田 正博 / ハナダ マサヒロ / 平成7年9月7日',
                 'structured' => [
@@ -187,10 +187,10 @@ class OcrProcessTest extends TestCase
     public function test_process_image_returns_readiness_error_when_ai_model_is_still_loading(): void
     {
         Storage::fake('local');
-        config()->set('services.ai.url', 'http://ai-service:5000');
+        config()->set('services.ai.url', 'http://localhost:5000');
 
         Http::fake([
-            'http://ai-service:5000/health' => Http::response([
+            'http://localhost:5000/health' => Http::response([
                 'detail' => 'OCR engine is loading.',
             ], 503),
         ]);

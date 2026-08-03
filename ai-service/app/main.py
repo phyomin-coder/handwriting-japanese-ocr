@@ -6,20 +6,18 @@ import re
 from contextlib import asynccontextmanager
 from typing import Any, List, Tuple
 
+import torch
 import numpy as np
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile, Request, Depends
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
+# Make sure to import Qwen2_5_VLForConditionalGeneration and AutoProcessor
+from transformers import Qwen2_5_VLForConditionalGeneration, AutoProcessor
+from qwen_vl_utils import process_vision_info
 
 # Configure logging at the top of the file to ensure all messages are captured
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 
 logger = logging.getLogger(__name__)
-
-ocr_engine: Any = None
-ocr_engines: dict[str, Any] = {}
-ocr_engine_type: str | None = None
-engine_error: str | None = None
-warmup_task: asyncio.Task[None] | None = None
 
 FORM_BBOX_RATIO = (0.01, 0.16, 0.69, 0.45)
 FIELD_RATIOS = {
@@ -56,97 +54,49 @@ JAPANESE_CHAR_PATTERN = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
 PUNCT_ONLY_PATTERN = re.compile(r"^[\s\W_\uFF0E\u3002\u30FB\u2026\u30FC\uFF0D\u2014\-]*$")
 
 
-async def load_ocr_engine() -> None:
-    global ocr_engine, ocr_engines, ocr_engine_type, engine_error
- 
-    if ocr_engines or engine_error is not None:
-        logger.info("OCR engine already loaded or failed previously. Skipping load attempt.")
-        return
- 
+def load_ocr_engine(app: FastAPI) -> None:
+    """Loads the Qwen2.5-VL-32B model and tokenizer."""
     try:
-        engine_to_load = os.environ.get("OCR_ENGINE", "paddle_manga_hybrid").lower() 
-        logger.info("Attempting to load OCR engine(s): %s", engine_to_load)
-        
-        if engine_to_load == "gemini":
-            raise ValueError("Gemini OCR is no longer supported. Please choose another OCR_ENGINE type (e.g., 'paddle_manga_hybrid', 'google_vision', 'qwen_vl').")
+        # Changed the model id to the correct Qwen2.5-VL instruct model
+        model_id = "Qwen/Qwen2.5-VL-32B-Instruct" 
+        logger.info(f"Loading model: {model_id}...")
 
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        logger.info(f"Using device: {device}")
 
-        if engine_to_load in ("paddle_manga_hybrid", "manga_ocr"):
-            logger.info("Loading manga-ocr model...")
-            from manga_ocr import MangaOcr
-            manga_ocr_engine = MangaOcr(force_cpu=True)
-            ocr_engines["manga_ocr"] = manga_ocr_engine
-            ocr_engine = ocr_engines.get("manga_ocr")
-            ocr_engine_type = "manga_ocr"
-            logger.info("manga-ocr loaded successfully.")
+        # Correctly instantiating the Qwen2.5-VL model
+        model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+            model_id,
+            torch_dtype="auto",
+            device_map="auto"
+        )
+        # Using AutoProcessor for VL models
+        processor = AutoProcessor.from_pretrained(model_id)
 
-        if engine_to_load in ("paddle_manga_hybrid", "paddle_ocr", "qwen_vl"):
-            logger.info("Loading PaddleOCR models...")
-            from paddleocr import PaddleOCR
-            paddle_ocr_engine = PaddleOCR(use_angle_cls=False, lang='japan', use_gpu=False)
-            ocr_engines["paddle_ocr"] = paddle_ocr_engine
-            ocr_engine = ocr_engines.get("paddle_ocr")
-            ocr_engine_type = "paddle_ocr"
-            logger.info("PaddleOCR loaded successfully.")
+        app.state.ocr_engine = (model, processor)
+        app.state.ocr_engine_type = model_id
+        app.state.engine_error = None
 
-        if engine_to_load == "google_vision":
-            logger.info("Configuring Google Vision client...")
-            from google.cloud import vision
-            from google.api_core.client_options import ClientOptions
-            
-            api_key = os.environ.get("GOOGLE_API_KEY")
-            creds_file = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+        logger.info(f"{model_id} loaded successfully.")
 
-            if api_key:
-                logger.info("Using GOOGLE_API_KEY for authentication.")
-                client_options = ClientOptions(api_key=api_key)
-                google_vision_client = vision.ImageAnnotatorClient(client_options=client_options)
-            elif creds_file:
-                logger.info("Using GOOGLE_APPLICATION_CREDENTIALS for authentication.")
-                google_vision_client = vision.ImageAnnotatorClient()
-            else:
-                raise RuntimeError("Google Vision OCR requires either GOOGLE_API_KEY or GOOGLE_APPLICATION_CREDENTIALS to be set.")
-
-            ocr_engines["google_vision"] = google_vision_client
-            ocr_engine = google_vision_client
-            ocr_engine_type = "google_vision"
-            logger.info("Google Vision client configured successfully.")
-
-        if engine_to_load == "paddle_manga_hybrid":
-            ocr_engine_type = "paddle_manga_hybrid"
-
-        if engine_to_load == "qwen_vl":
-            logger.info("Configuring Qwen-VL client...")
-            from http import HTTPStatus
-            import dashscope
-            api_key = os.environ.get("QWEN_API_KEY")
-            if not api_key:
-                raise RuntimeError("Qwen-VL OCR requires QWEN_API_KEY to be set.")
-            
-            dashscope.api_key = api_key
-            # For Qwen-VL we just need to set the API key. The model is called in its function.
-            # We will store the client/model object if the library has one, here we just configure the key.
-            ocr_engines["qwen_vl"] = "configured" # Placeholder
-            ocr_engine_type = "qwen_vl"
-            logger.info("Qwen-VL client configured successfully.")
-
-        if not ocr_engines:
-            raise ValueError(f"Unknown OCR_ENGINE type specified: {engine_to_load}")
-
-        engine_error = None
-        logger.info("OCR Engine(s) loaded successfully. Type: %s", ocr_engine_type)
     except Exception as exc:
-        ocr_engine = None
-        ocr_engines = {}
-        ocr_engine_type = None
-        engine_error = f"{os.environ.get('OCR_ENGINE', 'paddle_manga_hybrid').lower()}: {exc}"
-        logger.exception("Failed to load OCR engine.")
+        logger.exception(f"Failed to load model {model_id}")
+        app.state.ocr_engine = None
+        app.state.ocr_engine_type = None
+        app.state.engine_error = str(exc)
 
 
-async def ensure_ocr_engine() -> None:
-    if not ocr_engines and engine_error is None:
-        await load_ocr_engine()
+def get_ocr_engine(request: Request):
 
+    engine = request.app.state.ocr_engine
+
+    if engine is None:
+        raise HTTPException(
+            status_code=503,
+            detail="OCR engine is not ready"
+        )
+
+    return engine
 
 def preprocess_image(image: Image.Image) -> Image.Image:
     """
@@ -314,88 +264,67 @@ def parse_birth_date_with_context(text: str | None, era_hint: str | None = None)
     return birth_date, birth_date_iso
 
 
-def ocr_image_with_google_vision(image: Image.Image) -> str:
-    if "google_vision" not in ocr_engines:
-        raise RuntimeError("Google Vision engine is not loaded.")
-    client = ocr_engines["google_vision"]
+def ocr_image_with_local_engine(
+    image: Image.Image,
+    engine: Any
+) -> str:
+    """
+    Performs OCR on an image using the loaded Qwen2.5-VL model.
+    """
     try:
-        from google.cloud import vision
-        buffer = io.BytesIO()
-        image.save(buffer, format="PNG")
-        content = buffer.getvalue()
-        gcp_image = vision.Image(content=content)
-        response = client.document_text_detection(image=gcp_image)
-        if response.error.message:
-            raise Exception(f"Google Vision API error: {response.error.message}")
-        return normalize_text(response.full_text_annotation.text)
-    except Exception as e:
-        logger.error(f"Google Vision OCR failed: {e}")
-        return ""
+        model, processor = engine # Expect processor instead of tokenizer
+        device = model.device
 
-def ocr_image_with_qwen(image: Image.Image, paddle_text: str, manga_text: str) -> str:
-    if "qwen_vl" not in ocr_engines:
-        raise RuntimeError("Qwen-VL engine is not loaded.")
-    
-    from dashscope.api_types.multimodal_conversation_types import Message, Role
-    from dashscope.api_types.multimodal_conversation_params import MultimodalConversationParam
-    import dashscope
+        prompt = "これは何の画像ですか？画像からすべての日本語テキストを書き写してください。"
 
-    try:
-        buffer = io.BytesIO()
-        image.save(buffer, format="PNG")
-        image_bytes = buffer.getvalue()
+        # Use the correct message format for Vision-Language models
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": image}, 
+                    {"type": "text", "text": prompt}
+                ]
+            }
+        ]
         
-        prompt = f"""This is an image of a Japanese form. Two OCR models have extracted the following text:
-<manga_ocr_text>
-{manga_text}
-</manga_ocr_text>
-<paddle_ocr_text>
-{paddle_text}
-</paddle_ocr_text>
-Analyze the image and the provided OCR texts. Synthesize them to produce the most accurate and complete transcription of the text in the image. Preserve the original layout. Provide only the final, corrected text.
-"""
-        response = dashscope.MultimodalConversation.call(model='qwen-vl-max', messages=[{'role': 'user', 'content': [{'image': image_bytes}, {'text': prompt}]}])
-        return normalize_text(response.output.choices[0].message.content)
+        # Apply processor formatting
+        text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        image_inputs, video_inputs = process_vision_info(messages)
+
+        model_inputs = processor(
+            text=[text],
+            images=image_inputs,
+            videos=video_inputs,
+            padding=True,
+            return_tensors="pt"
+        ).to(device)
+
+        # Generate text
+        generated_ids = model.generate(
+            **model_inputs,
+            max_new_tokens=1024,
+            do_sample=False
+        )
+        
+        generated_ids_trimmed = [
+            out_ids[len(in_ids):] for in_ids, out_ids in zip(model_inputs.input_ids, generated_ids)
+        ]
+        
+        response = processor.batch_decode(
+            generated_ids_trimmed, 
+            skip_special_tokens=True, 
+            clean_up_tokenization_spaces=False
+        )[0]
+
+        return normalize_text(response)
     except Exception as e:
-        logger.error(f"Qwen-VL OCR failed: {e}")
+        logger.exception(f"Qwen2.5-VL prediction error: {e}")
         return ""
 
-def ocr_image_with_local_engine(image: Image.Image) -> str:
-    # For hybrid or local engines, use manga-ocr as the primary for single-pass
-    engine = ocr_engines.get("manga_ocr")
-    if not engine:
-        raise RuntimeError("A local OCR engine (e.g., manga-ocr) is not loaded.")
-    try:
-        text = engine(image) or ""
-        return normalize_text(text)
-    except Exception as e:
-        logger.error(f"manga-ocr failed: {e}")
-        return ""
-
-
-def best_ocr_text(image: Image.Image, hints: tuple[str, ...] = ()) -> str:
-    best_text = ""
-    best_score = -1
-
-    engine_type = os.environ.get("OCR_ENGINE", "paddle_manga_hybrid").lower()
+def best_ocr_text(image: Image.Image, engine: Any, hints: tuple[str, ...] = ()) -> str:
     processed_image = preprocess_image(image)
-
-    if engine_type == "google_vision":
-        text = ocr_image_with_google_vision(processed_image)
-        return text
-    elif engine_type == "qwen_vl":
-        paddle_engine = ocr_engines.get("paddle_ocr")
-        paddle_text = normalize_text("".join(line[1][0] for line in paddle_engine.ocr(np.array(processed_image), cls=False)[0]))
-        manga_text = ocr_image_with_local_engine(processed_image)
-        text = ocr_image_with_qwen(processed_image, paddle_text, manga_text)
-        return text
-    else: # Local engines
-        text = ocr_image_with_local_engine(processed_image) # This now truly means local
-        score = score_text(text, hints)
-        if score > best_score:
-            best_text = text
-
-    return best_text
+    return ocr_image_with_local_engine(processed_image, engine)
 
 
 def crop_ratio(image: Image.Image, box: tuple[float, float, float, float], padding: float = 0.01) -> Image.Image:
@@ -558,6 +487,7 @@ def normalize_address(text: str | None) -> str | None:
 def extract_field_text(
     form: Image.Image,
     box: tuple[float, float, float, float],
+    engine: Any,
     hints: tuple[str, ...],
     field_name: str,
 ) -> str:
@@ -574,16 +504,15 @@ def extract_field_text(
 
         scaled_regions = [
             region,
-            region.resize((region.width * 2, region.height * 2)),
-            region.resize((region.width * 3, region.height * 3)),
+            region.resize(
+    (
+        int(region.width * 2),
+        int(region.height * 2)
+    )
+)
         ]
-
-        engine_type = os.environ.get("OCR_ENGINE", "paddle_manga_hybrid").lower()
         for scaled in scaled_regions:
-            if engine_type == "google_vision":
-                text = ocr_image_with_google_vision(scaled)
-            else:
-                text = ocr_image_with_local_engine(scaled)
+            text = ocr_image_with_local_engine(scaled, engine)
             candidates.append(text)
 
     return max(candidates, key=lambda text: score_field_text(field_name, text))
@@ -596,19 +525,19 @@ def has_meaningful_value(values: dict[str, Any]) -> bool:
     return False
 
 
-def extract_structured_fields(image: Image.Image) -> dict[str, Any]:
+def extract_structured_fields(image: Image.Image, engine: Any) -> dict[str, Any]:
     bbox = detect_form_bbox(image)
     form = image.crop(bbox).convert("RGB")
 
-    full_text = best_ocr_text(form, ("氏名", "フリガナ", "住所", "電話", "生年月日"))
+    full_text = best_ocr_text(form, engine, ("氏名", "フリガナ", "住所", "電話", "生年月日"))
 
-    name_kanji_raw = extract_field_text(form, FIELD_RATIOS["name_kanji"], ("氏名",), "name_kanji")
-    kana_raw = extract_field_text(form, FIELD_RATIOS["kana"], ("フリガナ", "カナ"), "kana")
-    gender_raw = extract_field_text(form, FIELD_RATIOS["gender"], ("男性", "女性"), "gender")
-    birth_raw = extract_field_text(form, FIELD_RATIOS["birth_date"], ("明治", "大正", "昭和", "平成", "令和"), "birth_date")
-    postal_raw = extract_field_text(form, FIELD_RATIOS["postal_code"], ("〒",), "postal_code")
-    address_raw = extract_field_text(form, FIELD_RATIOS["address"], ("住所",), "address")
-    phone_raw = extract_field_text(form, FIELD_RATIOS["phone_number"], ("電話",), "phone_number")
+    name_kanji_raw = extract_field_text(form, FIELD_RATIOS["name_kanji"], engine, ("氏名",), "name_kanji")
+    kana_raw = extract_field_text(form, FIELD_RATIOS["kana"], engine, ("フリガナ", "カナ"), "kana")
+    gender_raw = extract_field_text(form, FIELD_RATIOS["gender"], engine, ("男性", "女性"), "gender")
+    birth_raw = extract_field_text(form, FIELD_RATIOS["birth_date"], engine, ("明治", "大正", "昭和", "平成", "令和"), "birth_date")
+    postal_raw = extract_field_text(form, FIELD_RATIOS["postal_code"], engine, ("〒",), "postal_code")
+    address_raw = extract_field_text(form, FIELD_RATIOS["address"], engine, ("住所",), "address")
+    phone_raw = extract_field_text(form, FIELD_RATIOS["phone_number"], engine, ("電話",), "phone_number")
 
     gender_value = detect_gender_value(form) or normalize_gender(gender_raw) or normalize_gender(full_text)
     era_hint = detect_era_value(form)
@@ -643,84 +572,47 @@ def extract_structured_fields(image: Image.Image) -> dict[str, Any]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global warmup_task
-    warmup_task = asyncio.create_task(load_ocr_engine())
+    """Load the OCR model during startup and attach it to the app state."""
+    logger.info("Application starting up...")
+    # Running in a separate thread to avoid blocking the event loop for a long time
+    await asyncio.to_thread(
+    load_ocr_engine,
+    app
+)
     yield
-    if warmup_task is not None and not warmup_task.done():
-        warmup_task.cancel()
-
 
 app = FastAPI(title="Japanese OCR Engine", lifespan=lifespan)
 
-
 @app.get("/health")
-def health_check():
-    if not ocr_engines and warmup_task and not warmup_task.done():
-        detail_message = "OCR engine is loading."
-        if engine_error:
-            detail_message = f"OCR engine failed to load: {engine_error}"
-        raise HTTPException(status_code=503, detail=detail_message)
+async def health_check(request: Request):
+    """
+    Checks if the OCR engine is loaded and ready.
+    """
+    if request.app.state.ocr_engine is not None:
+        return {"status": "ok", "model_loaded": True}
 
-    if engine_error:
-        raise HTTPException(status_code=503, detail=f"OCR engine failed to load: {engine_error}")
+    if request.app.state.engine_error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"OCR engine failed to load: {request.app.state.engine_error}"
+        )
 
-    return {
-        "status": "ok",
-        "model_loaded": True,
-        "model_type": ocr_engine_type,
-        "loaded_engines": list(ocr_engines.keys()),
-        "model_error": engine_error,
-    }
+    raise HTTPException(
+        status_code=503,
+        detail="OCR engine is loading."
+    )
 
 
 @app.post("/predict")
-async def predict_text(file: UploadFile = File(...)):
-    if not file.content_type or not file.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="File must be an image.")
-
-    if not ocr_engines:
-        await ensure_ocr_engine() # Wait for the engine to load if not ready
-
-    if not ocr_engines:
-        raise HTTPException(status_code=503, detail="OCR model is not ready yet.")
-
+async def predict_image(file: UploadFile = File(...), engine: Any = Depends(get_ocr_engine)):
+    """
+    Receives an image, performs OCR, and returns structured data.
+    """
     try:
-        image_bytes = await file.read()
-        if not image_bytes:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        contents = await file.read()
+        image = Image.open(io.BytesIO(contents))
+    except UnidentifiedImageError:
+        raise HTTPException(status_code=400, detail="Invalid image file provided.")
 
-        try:
-            image = Image.open(io.BytesIO(image_bytes))
-            image.verify()
-            image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        except UnidentifiedImageError:
-            raise HTTPException(status_code=400, detail="Unsupported image file.")
-
-        structured = extract_structured_fields(image)
-        text = normalize_text(structured.get("raw_text") or "")
-
-        if PUNCT_ONLY_PATTERN.match(text):
-            raise HTTPException(
-                status_code=422,
-                detail="OCR output was not readable. Please try a clearer or closer image.",
-            )
-
-        if not has_meaningful_value(structured):
-            raise HTTPException(
-                status_code=422,
-                detail="OCR output did not contain readable form data. Please try a clearer scan.",
-            )
-
-        return {
-            "success": True,
-            "text": text,
-            "structured": structured,
-            "filename": file.filename,
-            "content_type": file.content_type,
-            "backend": ocr_engine_type or "unknown",
-        }
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception("OCR prediction failed")
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    structured_data = extract_structured_fields(image, engine)
+    return {"success": True, "text": structured_data.get("raw_text"), "structured": structured_data}

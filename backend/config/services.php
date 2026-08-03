@@ -36,7 +36,7 @@ return [
     ],
 
     'ai' => [
-        'url' => env('AI_SERVICE_URL', 'http://ai-service:5000'),
+        'url' => env('AI_SERVICE_URL', 'http://localhost:5000'),
         'timeout' => env('AI_SERVICE_TIMEOUT', 60),
         'health_timeout' => env('AI_SERVICE_HEALTH_TIMEOUT', 5),
     ],

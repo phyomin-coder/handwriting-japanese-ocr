@@ -131,11 +131,12 @@ class OcrController extends Controller
     private function checkAiServiceReadiness(string $aiServiceUrl, int $timeoutSeconds): ?string
     {
         try {
-            $response = Http::connectTimeout(min(3, max(1, $timeoutSeconds)))
-                ->timeout($timeoutSeconds)
+            $response = Http::connectTimeout(5)
+                ->timeout(max(6, $timeoutSeconds))
                 ->acceptJson()
                 ->get("{$aiServiceUrl}/health");
         } catch (ConnectionException $e) {
+            Log::warning('AI service health check connection failed: ' . $e->getMessage());
             return 'OCR service is unavailable.';
         }
 
